@@ -1,0 +1,521 @@
+"""
+Challenge 03: Multi-Step Research Agent
+=========================================
+A research agent that:
+  1. Plans a set of search queries to answer a complex question
+  2. Executes searches in parallel (fan-out via Send)
+  3. Evaluates the quality of search results
+  4. Synthesises findings into a structured report
+  5. Loops back if synthesis quality is insufficient
+
+This challenge demonstrates:
+  - Multi-step planning followed by execution
+  - Fan-out with Send for parallel search execution
+  - Results collection via Annotated list reducer
+  - Quality evaluation with loop-back
+  - Complex state management across many node types
+
+Graph topology:
+  START -> plan -> [fan-out per query via Send] -> search_worker -> collect
+        ^                                                               |
+        |                                                               v
+  [quality check] <- synthesise <- [all searches complete] <- collect
+        |
+        v
+       END (if quality sufficient or budget exhausted)
+"""
+
+from typing import Annotated, TypedDict, Optional, Any
+from operator import add
+
+from langchain_core.documents import Document
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.callbacks.manager import CallbackManagerForLLMRun
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+from langgraph.types import Send
+
+
+# ---------------------------------------------------------------------------
+# Mock search backend
+# ---------------------------------------------------------------------------
+
+SEARCH_DATABASE: dict[str, list[dict]] = {
+    "machine learning": [
+        {
+            "title": "Introduction to Machine Learning",
+            "content": "Machine learning is a subset of AI where algorithms learn from data to make predictions. Key paradigms: supervised, unsupervised, and reinforcement learning.",
+            "source": "ml_intro.com",
+            "quality": 0.9,
+        },
+        {
+            "title": "Deep Learning Fundamentals",
+            "content": "Deep learning uses neural networks with many layers. CNNs excel at image recognition; RNNs and Transformers handle sequences. GPUs accelerate training.",
+            "source": "deeplearning.io",
+            "quality": 0.88,
+        },
+    ],
+    "neural network": [
+        {
+            "title": "Neural Network Architecture",
+            "content": "Neural networks consist of layers: input, hidden, and output. Weights are learned via backpropagation and gradient descent. Activation functions introduce non-linearity.",
+            "source": "nn_guide.org",
+            "quality": 0.92,
+        },
+    ],
+    "transformer": [
+        {
+            "title": "Transformer Architecture",
+            "content": "Transformers use self-attention to process sequences in parallel. The attention mechanism assigns weights to all positions, enabling long-range dependencies.",
+            "source": "attention_is_all.ai",
+            "quality": 0.95,
+        },
+        {
+            "title": "BERT and GPT Models",
+            "content": "BERT uses bidirectional attention for understanding; GPT uses causal attention for generation. Both pre-train on large corpora then fine-tune on downstream tasks.",
+            "source": "language_models.io",
+            "quality": 0.91,
+        },
+    ],
+    "training": [
+        {
+            "title": "Model Training Techniques",
+            "content": "Training involves forward pass, loss computation, backpropagation, and weight updates. Techniques: batch normalisation, dropout, learning rate scheduling, early stopping.",
+            "source": "training_tips.ml",
+            "quality": 0.87,
+        },
+    ],
+}
+
+
+def mock_search(query: str, num_results: int = 2) -> list[dict]:
+    """Mock search engine. Returns results based on keyword matching."""
+    query_lower = query.lower()
+    results = []
+    for keyword, docs in SEARCH_DATABASE.items():
+        if keyword in query_lower:
+            results.extend(docs[:num_results])
+    if not results:
+        results = [{
+            "title": f"No results for: {query}",
+            "content": f"The search returned no specific results for '{query}'.",
+            "source": "fallback",
+            "quality": 0.1,
+        }]
+    return results[:num_results]
+
+
+# ---------------------------------------------------------------------------
+# State definitions
+# ---------------------------------------------------------------------------
+
+class SearchResult(TypedDict):
+    query: str
+    title: str
+    content: str
+    source: str
+    quality: float
+
+
+class ResearchState(TypedDict):
+    # Input
+    research_question: str
+
+    # Planning
+    search_queries: list[str]          # list of queries generated by planner
+    plan_iteration: int                # which planning cycle we are on
+
+    # Search execution
+    search_results: Annotated[list[SearchResult], add]  # accumulate across workers
+    searches_completed: Annotated[int, add]             # count completed searches
+
+    # Synthesis
+    synthesis: Optional[str]
+    synthesis_quality: float           # 0.0 - 1.0
+    synthesis_feedback: str
+
+    # Loop control
+    research_cycles: int
+    max_research_cycles: int
+
+    # Output
+    messages: Annotated[list[BaseMessage], add_messages]
+    final_report: Optional[str]
+
+
+class WorkerState(TypedDict):
+    """Isolated state for each search worker (used with Send)."""
+    query: str
+    num_results: int
+    search_results: list[SearchResult]  # this worker's results
+    searches_completed: int
+
+
+# ---------------------------------------------------------------------------
+# Mock LLM
+# ---------------------------------------------------------------------------
+
+class MockResearchLLM(BaseChatModel):
+    """Mock LLM for the research agent."""
+
+    model_name: str = "mock-research"
+
+    @property
+    def _llm_type(self) -> str:
+        return "mock-research"
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        prompt = str(messages[-1].content) if messages else ""
+        lower = prompt.lower()
+
+        if "generate" in lower and "quer" in lower:
+            content = self._plan_queries(lower)
+        elif "synthesise" in lower or "synthesize" in lower or "write a report" in lower:
+            content = self._synthesise(lower)
+        elif "evaluate" in lower and "synthesis" in lower:
+            content = self._evaluate_synthesis(lower)
+        else:
+            content = "Mock response."
+
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=content))])
+
+    def _plan_queries(self, prompt: str) -> str:
+        if "machine learning" in prompt:
+            return "neural network architecture\ntransformer model architecture\nmachine learning training techniques"
+        if "deep learning" in prompt:
+            return "deep neural networks\ntransformer attention mechanism\nGPU training deep learning"
+        return "query 1 about the topic\nquery 2 alternative aspect\nquery 3 detailed investigation"
+
+    def _synthesise(self, prompt: str) -> str:
+        result_count = prompt.count("source:")
+        if result_count == 0:
+            return "Insufficient information retrieved to provide a comprehensive answer."
+        return (
+            "## Research Synthesis\n\n"
+            "### Overview\n"
+            "Based on the retrieved information, this field encompasses several key areas:\n\n"
+            "### Key Findings\n"
+            "1. The foundational concepts involve layered processing and learned representations.\n"
+            "2. Modern architectures use attention mechanisms for improved performance.\n"
+            "3. Training involves iterative optimisation using gradient-based methods.\n\n"
+            "### Conclusion\n"
+            "The evidence consistently supports that advances in this domain stem from both "
+            "architectural innovations and improved training techniques."
+        )
+
+    def _evaluate_synthesis(self, prompt: str) -> str:
+        if "insufficient information" in prompt:
+            return "0.3\nThe synthesis lacks specific details and citations. More targeted research needed."
+        if "key findings" in prompt and "conclusion" in prompt:
+            return "0.85\nThe synthesis is comprehensive and well-structured with clear findings."
+        return "0.6\nThe synthesis provides good coverage but could be more specific."
+
+
+research_llm = MockResearchLLM()
+
+
+# ---------------------------------------------------------------------------
+# Node functions
+# ---------------------------------------------------------------------------
+
+def plan_node(state: ResearchState) -> dict:
+    """Generate a list of search queries to answer the research question."""
+    question = state["research_question"]
+    cycle = state["research_cycles"]
+    previous_results = state.get("search_results", [])
+
+    if cycle == 0:
+        prompt = (
+            f"Generate 3 specific search queries to answer this research question.\n"
+            f"Return one query per line, no numbering.\n"
+            f"Research question: {question}"
+        )
+    else:
+        # Re-planning: focus on gaps
+        feedback = state.get("synthesis_feedback", "")
+        covered = {r["source"] for r in previous_results}
+        prompt = (
+            f"The previous synthesis was insufficient: {feedback}\n"
+            f"Already searched: {list(covered)}\n"
+            f"Generate 2 new queries to fill gaps for: {question}\n"
+            f"Return one query per line."
+        )
+
+    response = research_llm.invoke(prompt)
+    queries = [q.strip() for q in response.content.strip().split("\n") if q.strip()]
+    print(f"[plan] Generated {len(queries)} queries for cycle {cycle}: {queries}")
+
+    return {
+        "search_queries": queries,
+        "searches_completed": 0,  # reset for this cycle (NOTE: add reducer means this adds 0)
+        "research_cycles": cycle + 1,
+        "messages": [AIMessage(content=f"Plan: Will search {len(queries)} queries.")],
+    }
+
+
+def fan_out_searches(state: ResearchState) -> list[Send]:
+    """
+    Create one Send per query, routing each to the search_worker node
+    with that query's isolated state.
+    """
+    sends = [
+        Send(
+            "search_worker",
+            {
+                "query": query,
+                "num_results": 2,
+                "search_results": [],
+                "searches_completed": 0,
+            }
+        )
+        for query in state["search_queries"]
+    ]
+    print(f"[fan_out] Dispatching {len(sends)} parallel searches")
+    return sends
+
+
+def search_worker_node(state: WorkerState) -> dict:
+    """
+    Execute a single search. This node runs in parallel (one per query).
+    Results are written to the parent state via the 'add' reducer.
+    """
+    query = state["query"]
+    print(f"[search_worker] Searching: {query!r}")
+
+    raw_results = mock_search(query, state["num_results"])
+    structured_results: list[SearchResult] = [
+        {
+            "query": query,
+            "title": r["title"],
+            "content": r["content"],
+            "source": r["source"],
+            "quality": r["quality"],
+        }
+        for r in raw_results
+    ]
+
+    return {
+        "search_results": structured_results,  # appended via 'add' reducer
+        "searches_completed": 1,               # added via 'add' reducer
+    }
+
+
+def synthesise_node(state: ResearchState) -> dict:
+    """Synthesise all search results into a research report."""
+    question = state["research_question"]
+    results = state.get("search_results", [])
+
+    if not results:
+        return {
+            "synthesis": "No search results available.",
+            "messages": [AIMessage(content="Synthesis: No results available.")],
+        }
+
+    context_parts = []
+    for r in results:
+        context_parts.append(
+            f"Source: {r['source']}\nTitle: {r['title']}\nContent: {r['content']}"
+        )
+    context = "\n\n---\n\n".join(context_parts)
+
+    prompt = (
+        f"Based on the following research results, synthesise and write a report "
+        f"answering: {question}\n\n"
+        f"Research results:\n{context}"
+    )
+
+    response = research_llm.invoke(prompt)
+    synthesis = response.content.strip()
+    print(f"[synthesise] Synthesis length: {len(synthesis)} chars")
+
+    return {
+        "synthesis": synthesis,
+        "messages": [AIMessage(content=f"Synthesis complete ({len(synthesis)} chars).")],
+    }
+
+
+def evaluate_synthesis_node(state: ResearchState) -> dict:
+    """Evaluate whether the synthesis adequately answers the research question."""
+    question = state["research_question"]
+    synthesis = state.get("synthesis", "")
+
+    prompt = (
+        f"Evaluate this synthesis on a scale 0.0 to 1.0.\n"
+        f"Question: {question}\n"
+        f"Synthesis: {synthesis}\n\n"
+        f"Return: '<score>\n<feedback>' e.g. '0.85\nGood coverage but missing X.'"
+    )
+
+    response = research_llm.invoke(prompt)
+    lines = response.content.strip().split("\n", 1)
+
+    try:
+        score = float(lines[0].strip())
+        feedback = lines[1].strip() if len(lines) > 1 else "No feedback."
+    except (ValueError, IndexError):
+        score = 0.5
+        feedback = response.content.strip()
+
+    print(f"[evaluate] Quality score: {score:.2f} — {feedback[:60]}...")
+
+    return {
+        "synthesis_quality": score,
+        "synthesis_feedback": feedback,
+    }
+
+
+def finalise_node(state: ResearchState) -> dict:
+    """Format the final research report."""
+    synthesis = state.get("synthesis", "No synthesis available.")
+    queries = state.get("past_queries", state.get("search_queries", []))
+    result_count = len(state.get("search_results", []))
+    cycles = state.get("research_cycles", 1)
+
+    report = (
+        f"# Research Report\n\n"
+        f"**Question:** {state['research_question']}\n\n"
+        f"**Research conducted:** {cycles} cycle(s), {result_count} sources reviewed\n\n"
+        f"---\n\n"
+        f"{synthesis}\n\n"
+        f"---\n"
+        f"*Quality score: {state.get('synthesis_quality', 0):.2f}*"
+    )
+
+    print(f"[finalise] Report generated ({len(report)} chars)")
+
+    return {
+        "final_report": report,
+        "messages": [AIMessage(content="Research complete. Final report generated.")],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Router functions
+# ---------------------------------------------------------------------------
+
+def route_after_evaluation(state: ResearchState) -> str:
+    """Route after synthesis evaluation: finalize or plan another cycle."""
+    quality = state.get("synthesis_quality", 0.0)
+    cycles = state.get("research_cycles", 1)
+    max_cycles = state.get("max_research_cycles", 2)
+
+    if quality >= 0.8:
+        print(f"[route] Quality {quality:.2f} >= 0.8 -> finalise")
+        return "finalise"
+
+    if cycles >= max_cycles:
+        print(f"[route] Max cycles ({max_cycles}) reached -> finalise")
+        return "finalise"
+
+    print(f"[route] Quality {quality:.2f} < 0.8, cycles {cycles}/{max_cycles} -> plan")
+    return "plan"  # re-plan and search again
+
+
+# ---------------------------------------------------------------------------
+# Graph construction
+# ---------------------------------------------------------------------------
+
+def build_research_graph() -> Any:
+    """
+    Build the multi-step research agent graph.
+
+    Key patterns:
+    - fan_out_searches uses Send to dispatch parallel workers
+    - search_results use the 'add' reducer to collect from all workers
+    - The evaluation loop enables quality-driven iteration
+    """
+    graph = StateGraph(ResearchState)
+
+    graph.add_node("plan", plan_node)
+    graph.add_node("search_worker", search_worker_node)
+    graph.add_node("synthesise", synthesise_node)
+    graph.add_node("evaluate", evaluate_synthesis_node)
+    graph.add_node("finalise", finalise_node)
+
+    # Entry -> plan
+    graph.add_edge(START, "plan")
+
+    # Plan -> fan-out to parallel search workers (via Send)
+    graph.add_conditional_edges(
+        "plan",
+        fan_out_searches,
+        ["search_worker"]  # all sends go to search_worker
+    )
+
+    # After each worker finishes -> synthesise
+    # (LangGraph waits for all Send targets to complete)
+    graph.add_edge("search_worker", "synthesise")
+
+    # Synthesise -> evaluate
+    graph.add_edge("synthesise", "evaluate")
+
+    # Evaluate -> either finalise or re-plan
+    graph.add_conditional_edges(
+        "evaluate",
+        route_after_evaluation,
+        {"finalise": "finalise", "plan": "plan"},
+    )
+
+    graph.add_edge("finalise", END)
+
+    return graph.compile()
+
+
+def create_initial_research_state(question: str) -> ResearchState:
+    """Create a properly initialised research state."""
+    return {
+        "research_question": question,
+        "search_queries": [],
+        "plan_iteration": 0,
+        "search_results": [],
+        "searches_completed": 0,
+        "synthesis": None,
+        "synthesis_quality": 0.0,
+        "synthesis_feedback": "",
+        "research_cycles": 0,
+        "max_research_cycles": 2,
+        "messages": [HumanMessage(content=question)],
+        "final_report": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    print("Challenge 03: Multi-Step Research Agent")
+    print("=" * 60)
+
+    research_app = build_research_graph()
+
+    questions = [
+        "How do transformer models work and what are their training techniques?",
+        "What is the relationship between machine learning and neural networks?",
+    ]
+
+    for question in questions:
+        print(f"\n{'='*60}")
+        print(f"Research Question: {question}")
+        print("-" * 60)
+
+        initial_state = create_initial_research_state(question)
+        result = research_app.invoke(initial_state, config={"recursion_limit": 50})
+
+        print(f"\n{'='*60}")
+        print("FINAL REPORT:")
+        print(result["final_report"])
+        print(f"\nStats:")
+        print(f"  Research cycles: {result['research_cycles']}")
+        print(f"  Total results: {len(result['search_results'])}")
+        print(f"  Final quality: {result['synthesis_quality']:.2f}")
+        print(f"  Queries used: {result['search_queries']}")
